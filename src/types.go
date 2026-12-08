@@ -4,6 +4,16 @@ package main
 type Service struct {
 	ID   string      `json:"ID"`
 	Spec ServiceSpec `json:"Spec"`
+	// ServiceStatus is only present when services are listed with status=true (API 1.41+).
+	ServiceStatus *ServiceStatus `json:"ServiceStatus,omitempty"`
+}
+
+// ServiceStatus holds the task counters the swarm manager computes for a service.
+// These are the numbers "docker service ls" shows in the REPLICAS column.
+type ServiceStatus struct {
+	RunningTasks   uint64 `json:"RunningTasks"`
+	DesiredTasks   uint64 `json:"DesiredTasks"`
+	CompletedTasks uint64 `json:"CompletedTasks"`
 }
 
 // ServiceSpec represents the specification of a service.
@@ -27,8 +37,10 @@ type Placement struct {
 
 // ServiceMode represents the mode of a service (replicated or global).
 type ServiceMode struct {
-	Replicated *ReplicatedService `json:"Replicated"`
-	Global     *GlobalService     `json:"Global"`
+	Replicated    *ReplicatedService `json:"Replicated"`
+	Global        *GlobalService     `json:"Global"`
+	ReplicatedJob *struct{}          `json:"ReplicatedJob"`
+	GlobalJob     *struct{}          `json:"GlobalJob"`
 }
 
 // ReplicatedService is for a replicated service.
@@ -42,6 +54,7 @@ type GlobalService struct{}
 // Task represents a task running as part of a service.
 type Task struct {
 	ID           string     `json:"ID"`
+	CreatedAt    string     `json:"CreatedAt"`
 	ServiceID    string     `json:"ServiceID"`
 	NodeID       string     `json:"NodeID"`
 	Slot         int        `json:"Slot"`
@@ -92,6 +105,8 @@ type NodeStatus struct {
 type TaskStatus struct {
 	State           string               `json:"State"`
 	Timestamp       string               `json:"Timestamp"`
+	Message         string               `json:"Message"`
+	Err             string               `json:"Err"`
 	ContainerStatus *TaskContainerStatus `json:"ContainerStatus,omitempty"`
 }
 
@@ -154,6 +169,29 @@ type NodeStatusResult struct {
 	Availability string `json:"availability"`
 	State        string `json:"state"`
 	Addr         string `json:"addr"`
+}
+
+// ServiceSummary is one element of the JSON array returned by swarm.services.get.
+type ServiceSummary struct {
+	Name            string `json:"name"`
+	ID              string `json:"id"`
+	Stack           string `json:"stack"`
+	Mode            string `json:"mode"`
+	ReplicasDesired uint64 `json:"replicas_desired"`
+	ReplicasRunning uint64 `json:"replicas_running"`
+	// TasksTotal is the number of tasks the swarm currently remembers for the service.
+	TasksTotal int `json:"tasks_total"`
+	// TasksFailed is the number of failed/rejected tasks whose failure falls within the window.
+	TasksFailed int `json:"tasks_failed"`
+	// LastFailure is the unix time of the most recent failed/rejected task still in history, 0 if none.
+	LastFailure int64 `json:"last_failure"`
+	// LastError and LastExitCode describe that most recent failed task.
+	LastError    string `json:"last_error"`
+	LastExitCode int    `json:"last_exit_code"`
+	// LastStart is the unix time the youngest running task entered the running state, 0 if none is running.
+	LastStart int64 `json:"last_start"`
+	// Uptime is the age in seconds of the youngest running task, 0 if none is running.
+	Uptime int64 `json:"uptime"`
 }
 
 // ErrorMessage represents the API error message from Docker.

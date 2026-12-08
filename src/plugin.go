@@ -23,8 +23,10 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"golang.zabbix.com/sdk/conf"
 	"golang.zabbix.com/sdk/errs"
 	"golang.zabbix.com/sdk/metric"
 	"golang.zabbix.com/sdk/plugin"
@@ -35,6 +37,10 @@ const (
 	// Name of the plugin.
 	Name = "DockerSwarm"
 
+	// defaultTimeout (seconds) is used until the agent sends its configuration.
+	defaultTimeout = 30
+
+	servicesGetMetric      = swarmMetricKey("swarm.services.get")
 	serviceDiscoveryMetric = swarmMetricKey("swarm.services.discovery")
 	serviceReplicasDesired = swarmMetricKey("swarm.service.replicas_desired")
 	serviceReplicasRunning = swarmMetricKey("swarm.service.replicas_running")
@@ -50,27 +56,43 @@ const (
 )
 
 var (
-	_ plugin.Exporter = (*swarmPlugin)(nil)
-	_ plugin.Runner   = (*swarmPlugin)(nil)
+	_ plugin.Exporter     = (*swarmPlugin)(nil)
+	_ plugin.Runner       = (*swarmPlugin)(nil)
+	_ plugin.Configurator = (*swarmPlugin)(nil)
 )
 
 type swarmMetricKey string
 
 type swarmMetric struct {
 	metric  *metric.Metric
-	handler func(ctx context.Context, params []string) (any, error)
+	handler func(p *swarmPlugin, ctx context.Context, params []string) (any, error)
+}
+
+// pluginOptions are the Plugins.DockerSwarm.* parameters of the agent configuration.
+type pluginOptions struct {
+	// System is parsed by the agent itself; it is listed so that strict parsing accepts it.
+	System plugin.SystemOptions `conf:"optional,name=System"` //nolint:staticcheck
+
+	// SocketPath is the Docker daemon unix socket.
+	SocketPath string `conf:"optional"`
+
+	// Timeout (seconds) limits one metric collection when the agent passes no item timeout.
+	Timeout int `conf:"optional,range=1:600"`
 }
 
 type swarmPlugin struct {
 	plugin.Base
+	mu      sync.RWMutex
 	client  *client
+	timeout int
 	metrics map[swarmMetricKey]*swarmMetric
 }
 
 // Launch launches the DockerSwarm plugin. Blocks until plugin execution has finished.
 func Launch() error {
 	p := &swarmPlugin{
-		client: newClient("/var/run/docker.sock", 30),
+		client:  newClient(defaultSocketPath),
+		timeout: defaultTimeout,
 	}
 
 	err := p.registerMetrics()
@@ -103,20 +125,67 @@ func (p *swarmPlugin) Stop() {
 	p.Infof("DockerSwarm plugin stopped")
 }
 
+// Validate checks the Plugins.DockerSwarm.* parameters during agent startup.
+func (*swarmPlugin) Validate(privateOptions any) error {
+	var opts pluginOptions
+
+	err := conf.UnmarshalStrict(privateOptions, &opts)
+	if err != nil {
+		return errs.Wrap(err, "invalid DockerSwarm plugin configuration")
+	}
+
+	return nil
+}
+
+// Configure applies the Plugins.DockerSwarm.* parameters.
+func (p *swarmPlugin) Configure(global *plugin.GlobalOptions, privateOptions any) {
+	var opts pluginOptions
+
+	err := conf.UnmarshalStrict(privateOptions, &opts)
+	if err != nil {
+		p.Warningf("cannot apply DockerSwarm plugin configuration, using defaults: %s", err.Error())
+
+		opts = pluginOptions{}
+	}
+
+	if opts.Timeout == 0 && global != nil {
+		opts.Timeout = global.Timeout
+	}
+
+	if opts.Timeout <= 0 {
+		opts.Timeout = defaultTimeout
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.client = newClient(opts.SocketPath)
+	p.timeout = opts.Timeout
+}
+
 // Export collects all the metrics.
-func (p *swarmPlugin) Export(key string, rawParams []string, _ plugin.ContextProvider) (any, error) {
+func (p *swarmPlugin) Export(key string, rawParams []string, provider plugin.ContextProvider) (any, error) {
 	m, ok := p.metrics[swarmMetricKey(key)]
 	if !ok {
 		return nil, errs.New("unknown metric " + key)
 	}
 
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		30*time.Second,
-	)
+	p.mu.RLock()
+	cli, timeout := p.client, p.timeout
+	p.mu.RUnlock()
+
+	// The agent passes the item timeout (item-level or global); it wins over the plugin default.
+	if provider != nil && provider.Timeout() > 0 {
+		timeout = provider.Timeout()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
 	defer cancel()
 
-	res, err := m.handler(ctx, rawParams)
+	// Request-scoped copy: every Docker API call made by the handler inherits the deadline.
+	req := &swarmPlugin{Base: p.Base, client: cli.withContext(ctx), timeout: timeout}
+
+	res, err := m.handler(req, ctx, rawParams)
 	if err != nil {
 		return nil, errs.Wrap(err, "failed to execute handler")
 	}
@@ -126,13 +195,21 @@ func (p *swarmPlugin) Export(key string, rawParams []string, _ plugin.ContextPro
 
 func (p *swarmPlugin) registerMetrics() error {
 	p.metrics = map[swarmMetricKey]*swarmMetric{
+		servicesGetMetric: {
+			metric: metric.New(
+				"Returns the state of all Docker Swarm services as one JSON array (master item).",
+				nil,
+				false,
+			),
+			handler: (*swarmPlugin).getServicesSummary,
+		},
 		serviceDiscoveryMetric: {
 			metric: metric.New(
 				"Discover Docker Swarm services with stack information.",
 				nil,
 				false,
 			),
-			handler: p.discoverServices,
+			handler: (*swarmPlugin).discoverServices,
 		},
 		serviceReplicasDesired: {
 			metric: metric.New(
@@ -140,7 +217,7 @@ func (p *swarmPlugin) registerMetrics() error {
 				nil,
 				false,
 			),
-			handler: p.getDesiredReplicas,
+			handler: (*swarmPlugin).getDesiredReplicas,
 		},
 		serviceReplicasRunning: {
 			metric: metric.New(
@@ -148,7 +225,7 @@ func (p *swarmPlugin) registerMetrics() error {
 				nil,
 				false,
 			),
-			handler: p.getRunningTasks,
+			handler: (*swarmPlugin).getRunningTasks,
 		},
 		serviceRestartCount: {
 			metric: metric.New(
@@ -156,7 +233,7 @@ func (p *swarmPlugin) registerMetrics() error {
 				nil,
 				false,
 			),
-			handler: p.getServiceRestarts,
+			handler: (*swarmPlugin).getServiceRestarts,
 		},
 		serviceTaskCount: {
 			metric: metric.New(
@@ -164,7 +241,7 @@ func (p *swarmPlugin) registerMetrics() error {
 				nil,
 				false,
 			),
-			handler: p.getServiceTaskCount,
+			handler: (*swarmPlugin).getServiceTaskCount,
 		},
 		serviceLastRestart: {
 			metric: metric.New(
@@ -172,7 +249,7 @@ func (p *swarmPlugin) registerMetrics() error {
 				nil,
 				false,
 			),
-			handler: p.getServiceLastRestart,
+			handler: (*swarmPlugin).getServiceLastRestart,
 		},
 		stackDiscoveryMetric: {
 			metric: metric.New(
@@ -180,7 +257,7 @@ func (p *swarmPlugin) registerMetrics() error {
 				nil,
 				false,
 			),
-			handler: p.discoverStacks,
+			handler: (*swarmPlugin).discoverStacks,
 		},
 		stackHealthMetric: {
 			metric: metric.New(
@@ -188,7 +265,7 @@ func (p *swarmPlugin) registerMetrics() error {
 				nil,
 				false,
 			),
-			handler: p.getStackHealth,
+			handler: (*swarmPlugin).getStackHealth,
 		},
 		replicaDiscoveryMetric: {
 			metric: metric.New(
@@ -196,7 +273,7 @@ func (p *swarmPlugin) registerMetrics() error {
 				nil,
 				false,
 			),
-			handler: p.discoverReplicas,
+			handler: (*swarmPlugin).discoverReplicas,
 		},
 		replicaStatsMetric: {
 			metric: metric.New(
@@ -204,7 +281,7 @@ func (p *swarmPlugin) registerMetrics() error {
 				nil,
 				false,
 			),
-			handler: p.getReplicaStats,
+			handler: (*swarmPlugin).getReplicaStats,
 		},
 		nodeDiscoveryMetric: {
 			metric: metric.New(
@@ -212,7 +289,7 @@ func (p *swarmPlugin) registerMetrics() error {
 				nil,
 				false,
 			),
-			handler: p.discoverNodes,
+			handler: (*swarmPlugin).discoverNodes,
 		},
 		nodeStatusMetric: {
 			metric: metric.New(
@@ -220,7 +297,7 @@ func (p *swarmPlugin) registerMetrics() error {
 				nil,
 				false,
 			),
-			handler: p.getNodeStatus,
+			handler: (*swarmPlugin).getNodeStatus,
 		},
 	}
 

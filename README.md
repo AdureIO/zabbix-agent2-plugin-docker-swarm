@@ -90,7 +90,7 @@ sudo install -m 755 -o root -g root /tmp/docker-swarm /var/lib/zabbix/plugins/do
 ```bash
 sudo tee /etc/zabbix/zabbix_agent2.d/docker-swarm.conf <<EOF
 Plugins.DockerSwarm.System.Path=/var/lib/zabbix/plugins/docker-swarm
-Plugins.DockerSwarm.System.Timeout=30
+Plugins.DockerSwarm.Timeout=30
 EOF
 ```
 
@@ -134,6 +134,9 @@ Zabbix aggregates replica metrics across all nodes automatically via the LLD dis
 ## Quick Start
 
 ```bash
+# All services in one call (master item)
+zabbix_get -s localhost -k "swarm.services.get"
+
 # Service and stack discovery
 zabbix_get -s localhost -k "swarm.services.discovery"
 zabbix_get -s localhost -k "swarm.stacks.discovery"
@@ -161,6 +164,26 @@ zabbix_get -s localhost -k "swarm.replica.stats[mystack_web/slot/1]"
 ## Supported Metrics
 
 ### Service metrics
+
+**Recommended: one master item.** `swarm.services.get[<window>]` returns every service in a single JSON array using two Docker API calls in total (`/services?status=true` and `/tasks`), regardless of the number of services. Build discovery and all per-service values on top of it with dependent items (the bundled template does). `<window>` is the period in seconds in which failed tasks are counted (default `3600`, range 60–604800).
+
+```json
+[{"name":"api","id":"x1y2…","stack":"standalone","mode":"replicated",
+  "replicas_desired":1,"replicas_running":1,
+  "tasks_total":5,"tasks_failed":4,
+  "last_failure":1796737035,"last_error":"task: non-zero exit (1)","last_exit_code":1,
+  "last_start":1796737575,"uptime":182}]
+```
+
+| Field | Meaning |
+|-------|---------|
+| `replicas_desired`, `replicas_running` | Counters computed by the swarm manager — the same numbers `docker service ls` shows. Correct for global services, placement constraints and stopped (`0/0`) services |
+| `tasks_failed` | Tasks in state `failed` or `rejected` whose failure time is inside the window |
+| `last_failure`, `last_error`, `last_exit_code` | Time (unixtime), error text and container exit code of the most recent failed task still in swarm history |
+| `last_start`, `uptime` | When the youngest running task started, and its age in seconds (`0` if nothing runs) |
+| `mode` | `replicated`, `global`, `replicated-job` or `global-job` |
+
+**Per-service keys.** These still work, but each call lists all services and then queries tasks, so with many services they cost two or more Docker API calls per item per poll. Prefer the master item above.
 
 | Key | Description | Returns |
 |-----|-------------|---------|
@@ -267,45 +290,60 @@ The plugin calculates desired replicas correctly for all service configurations:
 
 This prevents false replica-mismatch alerts when nodes are drained, paused, or constrained by placement rules.
 
-## Restart Detection
+## Crash-Loop Detection
 
-`swarm.service.restarts` counts only tasks with `state=failed` (container crashed). It deliberately excludes:
+Swarm does not restart a failed container; it creates a new task with a new container. A service that keeps crashing therefore looks like an endless series of short-lived containers, and swarm remembers only the last few of them per slot (`task-history-limit`, 5 by default).
 
-- Tasks in transitional states (`preparing`, `starting`, `assigned`) — normal container lifecycle
-- Tasks intentionally stopped (`state=shutdown`) — rolling updates and scale-downs
-
-Because Docker retains only the last ~5 tasks per slot, this counter is **not cumulative** — do not use Delta storage type. Use `change()>0` in triggers instead:
+For that reason a cumulative restart counter cannot be built from the Docker API, and `change()` on a history-capped counter goes quiet once the history is full. The template uses a level instead of a change:
 
 ```
-# Detect new task failures
-change(/YourHost/swarm.service.restarts[{#SERVICE.KEY}])>0
-
-# Detect any restart (more sensitive)
-change(/YourHost/swarm.service.last_restart[{#SERVICE.KEY}])>0
+last(tasks_failed) >= {$SWARM.CRASHLOOP.COUNT}      # 3 failed tasks within {$SWARM.FAIL.WINDOW} (1h)
+and last(uptime)   <  {$SWARM.STABLE.UPTIME}        # current task younger than 30m, or nothing running
+and last(replicas_desired) > 0                       # not a service that was stopped on purpose
 ```
+
+This raises one problem per service for as long as it keeps crashing, and resolves it once the newest task has stayed up for `{$SWARM.STABLE.UPTIME}` or the failures have left the window. A deploy or a rolling update produces `shutdown` tasks, not failed ones, so it does not fire.
+
+Limits worth knowing:
+
+- `tasks_failed` cannot exceed what swarm keeps. Keep `{$SWARM.CRASHLOOP.COUNT}` at or below `task-history-limit - 1`; with `task-history-limit` of 1 or 2 the trigger cannot work.
+- A container that exits with code 0 and is restarted ends as `complete`, not `failed`, and is not counted.
+- `swarm.service.restarts` (per-service key) counts failed tasks in the whole remembered history, without a time window.
 
 ## Zabbix Template
 
 The included `zabbix_template_docker_swarm.yaml` (Zabbix 7.4+) provides:
 
-### Discovery rules
+### Service monitoring
 
-| Rule | Interval | Items | Graphs | Triggers |
+All items are passive checks. One master item, `swarm.services.get[{$SWARM.FAIL.WINDOW}]` (1m), feeds a dependent discovery rule keyed by service name and six dependent items per service: desired replicas, running replicas, failed tasks in window, uptime of the youngest replica, last task error, last task exit code.
+
+| Trigger | Severity | Condition |
+|---|---|---|
+| Swarm service X: no running replicas | High | nothing running for `{$SWARM.DOWN.TIME}` while replicas are desired |
+| Swarm service X: running replicas below desired | Warning | fewer than desired for `{$SWARM.DOWN.TIME}`; depends on the trigger above |
+| Swarm service X: crash loop | Average | see [Crash-Loop Detection](#crash-loop-detection) |
+| Swarm: no data from the Docker Swarm plugin | Warning | master item silent for 10m |
+
+| Macro | Default | Purpose |
+|---|---|---|
+| `{$SWARM.FAIL.WINDOW}` | `3600` | seconds in which failed tasks are counted |
+| `{$SWARM.CRASHLOOP.COUNT}` | `3` | failed tasks that mean a crash loop |
+| `{$SWARM.STABLE.UPTIME}` | `30m` | uptime that ends the crash-loop problem |
+| `{$SWARM.DOWN.TIME}` | `5m` | hold time for the replica triggers |
+| `{$SWARM.SERVICE.MATCHES}` / `{$SWARM.SERVICE.NOT_MATCHES}` | `.*` / `CHANGE_IF_NEEDED` | service name filter for discovery |
+
+A service that disappears is disabled after 1h and deleted after 7d.
+
+### Other discovery rules
+
+| Rule | State | Interval | Items | Triggers |
 |---|---|---|---|---|
-| Service Discovery | 5m | desired replicas, running replicas, failed tasks, last restart | replicas, failed tasks | replica mismatch, task failure, restart |
-| Stack Discovery | 10m | health JSON, health %, unhealthy count | health % | unhealthy services, health < 100% |
-| Node Discovery | 10m | status JSON, availability, state | — | not ready, availability changed |
-| Replica Discovery | 5m | stats JSON, CPU %, CPU ns, mem bytes, mem %, mem limit | CPU %, memory | high CPU (>80% 5m avg), high memory (>90%) |
+| Node Discovery | enabled | 10m | status JSON, availability, state | not ready, availability changed |
+| Stack Discovery | disabled | 10m | health JSON, health %, unhealthy count | unhealthy services, health < 100% |
+| Replica Discovery | disabled | 5m | stats JSON, CPU %, CPU ns, mem bytes, mem %, mem limit | high CPU (>80% 5m avg), high memory (>90%) |
 
-### Embedded dashboard (3 pages)
-
-| Page | Contents |
-|---|---|
-| Overview | Active problems, node status table, stack health table, service trigger overview grid |
-| Services | Replica count graphs (running vs desired), failed task graphs, stack health % graphs |
-| Resources | CPU % graphs per replica, memory graphs per replica (usage vs limit), resource alerts |
-
-The dashboard is a **template dashboard** — it is automatically scoped to each host the template is linked to, no manual widget configuration needed.
+Stack and replica discovery are shipped disabled: stack health repeats what the per-service triggers already say, and replica stats cost one extra Docker API call per replica per poll. Enable them on the host if you need them.
 
 ## Troubleshooting
 

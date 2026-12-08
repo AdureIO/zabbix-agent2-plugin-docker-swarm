@@ -55,6 +55,10 @@ jobs:
       working-directory: ./src
       run: GOOS=linux go vet ./...
 
+    - name: Run tests
+      working-directory: ./src
+      run: go test ./...
+
     - name: Run go mod tidy check
       working-directory: ./src
       run: |

@@ -5,98 +5,250 @@ zabbix_export:
       template: 'Docker Swarm'
       name: 'Docker Swarm'
       description: |
-        Monitors Docker Swarm services, stacks, replicas and nodes via zabbix-agent2-plugin-docker-swarm.
-        Deploy the plugin on every swarm node for full replica stats coverage.
-        Items default to ZABBIX_ACTIVE. Change to ZABBIX_PASSIVE if your agents use passive checks.
+        Monitors Docker Swarm services and nodes via zabbix-agent2-plugin-docker-swarm (run the agent on a manager node).
+        Services: one master item swarm.services.get (two Docker API calls per poll for the whole swarm) with dependent discovery and items; problems are raised per service, not per container.
+        Stack and per-replica discovery rules are shipped disabled: enable them if you need stack health or per-replica CPU/memory (one extra Docker API call per replica per poll).
+        All items are passive checks.
       groups:
         - name: 'Templates/Applications'
+
+      items:
+        - uuid: 1e561dcc578e4a878e982b267371ef60
+          name: 'Swarm: get services'
+          key: 'swarm.services.get[{$SWARM.FAIL.WINDOW}]'
+          delay: 1m
+          history: 1h
+          value_type: TEXT
+          trends: '0'
+          timeout: 15s
+          description: 'State of every swarm service as one JSON array. Master item for service discovery and all per-service items.'
+          tags:
+            - tag: component
+              value: raw
+          triggers:
+            - uuid: 3ead2c2de10840908bd153671b676eb8
+              expression: 'nodata(/Docker Swarm/swarm.services.get[{$SWARM.FAIL.WINDOW}],10m)=1'
+              name: 'Swarm: no data from the Docker Swarm plugin'
+              priority: WARNING
+              description: 'The master item returned nothing for 10 minutes: the plugin is not loaded, Docker is unreachable, or this node is not a swarm manager. Swarm services are not monitored meanwhile.'
+              tags:
+                - tag: scope
+                  value: availability
+      macros:
+        - macro: '{$SWARM.CRASHLOOP.COUNT}'
+          value: '3'
+          description: 'Failed tasks within {$SWARM.FAIL.WINDOW} that mean a crash loop. Keep it at or below the swarm task-history-limit minus one.'
+        - macro: '{$SWARM.DOWN.TIME}'
+          value: 5m
+          description: 'How long replicas must be missing before a problem is raised.'
+        - macro: '{$SWARM.FAIL.WINDOW}'
+          value: '3600'
+          description: 'Period in seconds in which failed tasks are counted (60-604800).'
+        - macro: '{$SWARM.SERVICE.MATCHES}'
+          value: '.*'
+          description: 'Services to discover (regular expression on the service name).'
+        - macro: '{$SWARM.SERVICE.NOT_MATCHES}'
+          value: CHANGE_IF_NEEDED
+          description: 'Services to exclude from discovery.'
+        - macro: '{$SWARM.STABLE.UPTIME}'
+          value: 30m
+          description: 'A task that has been running this long ends the crash-loop problem.'
 
       discovery_rules:
 
         # --- Services --------------------------------------------------------
-        - uuid: 9b369f75ccb544f48618a40103f6e11e
+        # One master item (two Docker API calls for the whole swarm) feeds the
+        # discovery rule and every per-service item below.
+        - uuid: 19b73b96e2324290bac1af2ad4ded328
           name: 'Docker Swarm Service Discovery'
-          key: 'swarm.services.discovery'
-          type: ZABBIX_ACTIVE
-          delay: 5m
-          lifetime: 1d
+          type: DEPENDENT
+          key: 'swarm.services.lld'
+          filter:
+            evaltype: AND
+            conditions:
+              - macro: '{#SERVICE.NAME}'
+                value: '{$SWARM.SERVICE.MATCHES}'
+              - macro: '{#SERVICE.NAME}'
+                value: '{$SWARM.SERVICE.NOT_MATCHES}'
+                operator: NOT_MATCHES_REGEX
           lifetime_type: DELETE_AFTER
-          description: 'Discovers all Swarm services with stable {#SERVICE.KEY} identifiers that survive redeploys.'
+          lifetime: 7d
+          enabled_lifetime_type: DISABLE_AFTER
+          enabled_lifetime: 1h
+          master_item:
+            key: 'swarm.services.get[{$SWARM.FAIL.WINDOW}]'
+          lld_macro_paths:
+            - lld_macro: '{#SERVICE.MODE}'
+              path: $.mode
+            - lld_macro: '{#SERVICE.NAME}'
+              path: $.name
+            - lld_macro: '{#STACK.NAME}'
+              path: $.stack
+          description: 'Discovers swarm services by name. The name survives redeploys and service re-creation, unlike service and task IDs.'
           item_prototypes:
-            - uuid: afb6130a88cd4e40842a05b5ffc09b38
-              name: 'Service {#SERVICE.NAME} ({#STACK.NAME}): desired replicas'
-              key: 'swarm.service.replicas_desired[{#SERVICE.KEY}]'
-              type: ZABBIX_ACTIVE
-              delay: 60s
-              value_type: UNSIGNED
-              description: >
-                Desired replica count. For global services this reflects eligible
-                nodes after placement constraints. MaxReplicasPerNode is applied
-                for replicated services.
-
-            - uuid: 369ea3e0f50e44ed81f606ce0af875f1
-              name: 'Service {#SERVICE.NAME} ({#STACK.NAME}): running replicas'
-              key: 'swarm.service.replicas_running[{#SERVICE.KEY}]'
-              type: ZABBIX_ACTIVE
-              delay: 60s
-              value_type: UNSIGNED
-
-            - uuid: cba86556c4aa4cf7a3f05c9c6400b89f
-              name: 'Service {#SERVICE.NAME} ({#STACK.NAME}): failed task count'
-              key: 'swarm.service.restarts[{#SERVICE.KEY}]'
-              type: ZABBIX_ACTIVE
-              delay: 60s
-              value_type: UNSIGNED
-              description: >
-                Count of failed (crashed) tasks in Docker task history (~5 per slot).
-                Does not count intentional shutdowns or rolling-update replacements.
-                Use change()>0 in triggers — do NOT use Delta storage type.
-
-            - uuid: 1120b8ff0dc6441f896f52e33c4575bd
-              name: 'Service {#SERVICE.NAME} ({#STACK.NAME}): last task start timestamp'
-              key: 'swarm.service.last_restart[{#SERVICE.KEY}]'
-              type: ZABBIX_ACTIVE
-              delay: 60s
-              value_type: UNSIGNED
-              units: unixtime
-              description: >
-                Unix timestamp when the most recent running task started.
-                Use change()>0 to detect that the service restarted.
-
+            - uuid: d1ed84ec1f5e425a81253c8807927edf
+              name: 'Service {#SERVICE.NAME}: desired replicas'
+              type: DEPENDENT
+              key: 'swarm.service.replicas.desired[{#SERVICE.NAME}]'
+              description: 'Number of tasks the swarm manager wants to run (0 for a stopped service).'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.name==''{#SERVICE.NAME}'')].replicas_desired.first()'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: 'swarm.services.get[{$SWARM.FAIL.WINDOW}]'
+              tags:
+                - tag: component
+                  value: swarm
+                - tag: service
+                  value: '{#SERVICE.NAME}'
+                - tag: stack
+                  value: '{#STACK.NAME}'
+            - uuid: 44645e3b57214d3383f299456e432bd5
+              name: 'Service {#SERVICE.NAME}: running replicas'
+              type: DEPENDENT
+              key: 'swarm.service.replicas.running[{#SERVICE.NAME}]'
+              description: 'Number of tasks currently in the running state.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.name==''{#SERVICE.NAME}'')].replicas_running.first()'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: 'swarm.services.get[{$SWARM.FAIL.WINDOW}]'
+              tags:
+                - tag: component
+                  value: swarm
+                - tag: service
+                  value: '{#SERVICE.NAME}'
+                - tag: stack
+                  value: '{#STACK.NAME}'
+            - uuid: d8a44a3e87cd48a8bf2640693354b240
+              name: 'Service {#SERVICE.NAME}: failed tasks in window'
+              type: DEPENDENT
+              key: 'swarm.service.tasks.failed[{#SERVICE.NAME}]'
+              description: 'Tasks that failed or were rejected during the last {$SWARM.FAIL.WINDOW} seconds. Swarm keeps only a few old tasks per slot (task-history-limit, 5 by default), so the value saturates; it stays above zero for as long as the service keeps crashing.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.name==''{#SERVICE.NAME}'')].tasks_failed.first()'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: 'swarm.services.get[{$SWARM.FAIL.WINDOW}]'
+              tags:
+                - tag: component
+                  value: swarm
+                - tag: service
+                  value: '{#SERVICE.NAME}'
+                - tag: stack
+                  value: '{#STACK.NAME}'
+            - uuid: 124faa47b91a4e2abfd9df674fa9cf02
+              name: 'Service {#SERVICE.NAME}: uptime of the youngest replica'
+              type: DEPENDENT
+              key: 'swarm.service.uptime[{#SERVICE.NAME}]'
+              units: uptime
+              description: 'Seconds since the most recently started running task entered the running state. 0 when nothing is running.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.name==''{#SERVICE.NAME}'')].uptime.first()'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: 'swarm.services.get[{$SWARM.FAIL.WINDOW}]'
+              tags:
+                - tag: component
+                  value: swarm
+                - tag: service
+                  value: '{#SERVICE.NAME}'
+                - tag: stack
+                  value: '{#STACK.NAME}'
+            - uuid: 8cfab5bf17ea4905ade83fa9de733046
+              name: 'Service {#SERVICE.NAME}: last task error'
+              type: DEPENDENT
+              key: 'swarm.service.last_error[{#SERVICE.NAME}]'
+              value_type: CHAR
+              trends: '0'
+              description: 'Error text of the most recent failed task still kept by the swarm.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.name==''{#SERVICE.NAME}'')].last_error.first()'
+                  error_handler: DISCARD_VALUE
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'swarm.services.get[{$SWARM.FAIL.WINDOW}]'
+              tags:
+                - tag: component
+                  value: swarm
+                - tag: service
+                  value: '{#SERVICE.NAME}'
+                - tag: stack
+                  value: '{#STACK.NAME}'
+            - uuid: 5ceee63a0d9d4ce38f9462a8463947b7
+              name: 'Service {#SERVICE.NAME}: last task exit code'
+              type: DEPENDENT
+              key: 'swarm.service.last_exit_code[{#SERVICE.NAME}]'
+              description: 'Container exit code of the most recent failed task still kept by the swarm.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.name==''{#SERVICE.NAME}'')].last_exit_code.first()'
+                  error_handler: DISCARD_VALUE
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'swarm.services.get[{$SWARM.FAIL.WINDOW}]'
+              tags:
+                - tag: component
+                  value: swarm
+                - tag: service
+                  value: '{#SERVICE.NAME}'
+                - tag: stack
+                  value: '{#STACK.NAME}'
           trigger_prototypes:
-            - uuid: 95787bbe360a402bb104f006722e3092
-              name: 'Service {#SERVICE.NAME} ({#STACK.NAME}): replica mismatch'
-              expression: >
-                last(/Docker Swarm/swarm.service.replicas_running[{#SERVICE.KEY}])
-                <>
-                last(/Docker Swarm/swarm.service.replicas_desired[{#SERVICE.KEY}])
+            - uuid: c1b85bc1a1c545489be226f0ea44e7cf
+              expression: 'max(/Docker Swarm/swarm.service.replicas.running[{#SERVICE.NAME}],{$SWARM.DOWN.TIME})=0 and min(/Docker Swarm/swarm.service.replicas.desired[{#SERVICE.NAME}],{$SWARM.DOWN.TIME})>0'
+              name: 'Swarm service {#SERVICE.NAME}: no running replicas'
+              opdata: 'Running: {ITEM.LASTVALUE1}, desired: {ITEM.LASTVALUE2}'
+              priority: HIGH
+              description: 'The service is supposed to run but had no running task for {$SWARM.DOWN.TIME}. A service stopped on purpose (0 desired replicas) does not fire.'
+              tags:
+                - tag: scope
+                  value: availability
+            - uuid: e1c2517a953e4a16876c81b428a85f93
+              expression: 'max(/Docker Swarm/swarm.service.replicas.running[{#SERVICE.NAME}],{$SWARM.DOWN.TIME})<min(/Docker Swarm/swarm.service.replicas.desired[{#SERVICE.NAME}],{$SWARM.DOWN.TIME})'
+              name: 'Swarm service {#SERVICE.NAME}: running replicas below desired'
+              opdata: 'Running: {ITEM.LASTVALUE1}, desired: {ITEM.LASTVALUE2}'
               priority: WARNING
-              description: 'Running replicas do not match the desired count.'
-              manual_close: 'YES'
-
-            - uuid: 6cf3368e05ae482d832cda96d80a4bcc
-              name: 'Service {#SERVICE.NAME} ({#STACK.NAME}): task failure detected'
-              expression: >
-                change(/Docker Swarm/swarm.service.restarts[{#SERVICE.KEY}])>0
-              priority: WARNING
-              description: >
-                A task for this service crashed recently.
-                Docker retains only the last ~5 tasks per slot.
-              manual_close: 'YES'
-
-            - uuid: 9bbbcdf5720c41a397dcb6f4b330276c
-              name: 'Service {#SERVICE.NAME} ({#STACK.NAME}): task restarted'
-              expression: >
-                change(/Docker Swarm/swarm.service.last_restart[{#SERVICE.KEY}])>0
-              priority: INFO
-              description: 'The most recent running task for this service changed (restart detected).'
-              manual_close: 'YES'
+              description: 'Fewer tasks than desired have been running for {$SWARM.DOWN.TIME}. The hold time keeps deploys and rolling updates silent.'
+              dependencies:
+                - name: 'Swarm service {#SERVICE.NAME}: no running replicas'
+                  expression: 'max(/Docker Swarm/swarm.service.replicas.running[{#SERVICE.NAME}],{$SWARM.DOWN.TIME})=0 and min(/Docker Swarm/swarm.service.replicas.desired[{#SERVICE.NAME}],{$SWARM.DOWN.TIME})>0'
+              tags:
+                - tag: scope
+                  value: availability
+            - uuid: a2b304e59f0149649d230cb233b1f06d
+              expression: 'last(/Docker Swarm/swarm.service.tasks.failed[{#SERVICE.NAME}])>={$SWARM.CRASHLOOP.COUNT} and last(/Docker Swarm/swarm.service.uptime[{#SERVICE.NAME}])<{$SWARM.STABLE.UPTIME} and last(/Docker Swarm/swarm.service.replicas.desired[{#SERVICE.NAME}])>0 and length(last(/Docker Swarm/swarm.service.last_error[{#SERVICE.NAME}]))>=0 and last(/Docker Swarm/swarm.service.last_exit_code[{#SERVICE.NAME}])>=0'
+              name: 'Swarm service {#SERVICE.NAME}: crash loop'
+              event_name: 'Swarm service {#SERVICE.NAME}: crash loop ({ITEM.LASTVALUE1} failed tasks)'
+              opdata: 'Failed tasks: {ITEM.LASTVALUE1}, last error: {ITEM.LASTVALUE4}, exit code: {ITEM.LASTVALUE5}'
+              priority: AVERAGE
+              description: |
+                At least {$SWARM.CRASHLOOP.COUNT} tasks of the service failed within {$SWARM.FAIL.WINDOW} seconds and the current task is younger than {$SWARM.STABLE.UPTIME} (or nothing is running).
+                One problem per service, no matter how many containers the swarm creates. It resolves when the newest task has stayed up for {$SWARM.STABLE.UPTIME} or the failures leave the window.
+              tags:
+                - tag: scope
+                  value: availability
 
         # --- Stacks ----------------------------------------------------------
         - uuid: df3b1c6e14b348a7b38fb057d0fbeddf
           name: 'Docker Compose Stack Discovery'
           key: 'swarm.stacks.discovery'
-          type: ZABBIX_ACTIVE
+          status: DISABLED
           delay: 10m
           lifetime: 1d
           lifetime_type: DELETE_AFTER
@@ -105,7 +257,6 @@ zabbix_export:
             - uuid: 3d08974f78eb41fba4ae45f5e9df7723
               name: 'Stack {#STACK.NAME}: health status'
               key: 'swarm.stack.health[{#STACK.NAME}]'
-              type: ZABBIX_ACTIVE
               delay: 60s
               value_type: TEXT
               description: >
@@ -156,7 +307,6 @@ zabbix_export:
         - uuid: 40cdab619bd84a9da3ce27cd7032b7c3
           name: 'Docker Swarm Node Discovery'
           key: 'swarm.nodes.discovery'
-          type: ZABBIX_ACTIVE
           delay: 10m
           lifetime: 1d
           lifetime_type: DELETE_AFTER
@@ -165,7 +315,6 @@ zabbix_export:
             - uuid: 7382c757e39c4f64b92ff3e42e74a15c
               name: 'Node {#NODE.HOSTNAME}: status'
               key: 'swarm.node.status[{#NODE.ID}]'
-              type: ZABBIX_ACTIVE
               delay: 60s
               value_type: TEXT
               description: 'JSON: hostname, role, availability, state, addr.'
@@ -217,7 +366,7 @@ zabbix_export:
         - uuid: 6d1a5171865a4100b4c219bbd0791f69
           name: 'Docker Swarm Replica Discovery'
           key: 'swarm.replicas.discovery'
-          type: ZABBIX_ACTIVE
+          status: DISABLED
           delay: 5m
           lifetime: 1d
           lifetime_type: DELETE_AFTER
@@ -229,7 +378,6 @@ zabbix_export:
             - uuid: 924b36658ebb446c8dd6748539444000
               name: 'Replica {#REPLICA.KEY}: stats'
               key: 'swarm.replica.stats[{#REPLICA.KEY}]'
-              type: ZABBIX_ACTIVE
               delay: 60s
               value_type: TEXT
               description: >
